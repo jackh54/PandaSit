@@ -1,0 +1,7 @@
+name: PandaSit
+version: ${project.version}
+main: com.pandascript.pandasit.PandaSit
+api-version: 1.20
+author: PandaScript
+description: Allows players to sit on stair blocks
+
