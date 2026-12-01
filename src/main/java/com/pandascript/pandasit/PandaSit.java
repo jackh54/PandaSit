@@ -124,7 +124,12 @@ public class PandaSit extends JavaPlugin implements Listener {
             stand.setPersistent(false);
         });
         seats.put(player.getUniqueId(), new Seat(marker, stair));
-        marker.addPassenger(player);
+        // Another plugin can cancel the mount (combat tag, region rules); then undo the seat.
+        if (!marker.addPassenger(player)) {
+            seats.remove(player.getUniqueId());
+            occupiedStairs.remove(stair);
+            marker.remove();
+        }
     }
 
     // Fires for every way a player leaves the seat: sneaking, teleporting, dying, or the marker being removed.
