@@ -1,0 +1,46 @@
+name: build
+
+# Every push and pull request builds the plugin. Pushing a tag like v1.2.3 also
+# publishes a GitHub release with the jar and changelog/1.2.3.md as its notes.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: mvn -B -ntp clean verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PandaSit
+          path: target/PandaSit-*.jar
+          retention-days: 14
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(mvn -q help:evaluate -Dexpression=project.version -DforceStdout)
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match the pom version $VERSION" >&2
+            exit 1
+          fi
+          NOTES="changelog/$VERSION.md"
+          if [ ! -f "$NOTES" ]; then
+            echo "Missing $NOTES" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "target/PandaSit-$VERSION.jar" --title "PandaSit $VERSION" --notes-file "$NOTES"
