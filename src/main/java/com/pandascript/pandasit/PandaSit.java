@@ -1,266 +1,184 @@
 package com.pandascript.pandasit;
 
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
-import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.Bisected;
+import org.bukkit.block.data.type.Stairs;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.entity.EntityDismountEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
-import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.player.PlayerToggleSneakEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.plugin.java.JavaPlugin;
-import org.bukkit.scheduler.BukkitRunnable;
 
-import java.util.*;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class PandaSit extends JavaPlugin implements Listener {
     private Set<Material> allowedStairs;
     private boolean requirePermission;
     private String sitPermission;
-    private Map<Player, ArmorStand> sittingPlayers;
-    private Map<Location, Player> occupiedStairs;
-    private SchedulerAdapter scheduler;
+    // Folia handles players in different regions on different threads, so both maps are shared across threads.
+    private final Map<UUID, Seat> seats = new ConcurrentHashMap<>();
+    private final Set<Location> occupiedStairs = ConcurrentHashMap.newKeySet();
+
+    private record Seat(ArmorStand marker, Location stair) {
+    }
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         loadConfig();
-        
-        sittingPlayers = new HashMap<>();
-        occupiedStairs = new HashMap<>();
-        
-        scheduler = detectScheduler();
-        
         getServer().getPluginManager().registerEvents(this, this);
-        
-        getLogger().info("PandaSit enabled");
     }
 
     @Override
     public void onDisable() {
-        for (Player player : new HashSet<>(sittingPlayers.keySet())) {
-            ArmorStand marker = sittingPlayers.remove(player);
-            if (marker != null) {
-                marker.removePassenger(player);
-                marker.remove();
+        for (Seat seat : seats.values()) {
+            // On Folia the plugin is only disabled at shutdown, where the non-persistent markers are discarded anyway.
+            if (Bukkit.isOwnedByCurrentRegion(seat.marker())) {
+                seat.marker().eject();
+                seat.marker().remove();
             }
-            occupiedStairs.values().removeIf(p -> p.equals(player));
         }
-        getLogger().info("PandaSit disabled");
+        seats.clear();
+        occupiedStairs.clear();
     }
 
     private void loadConfig() {
-        FileConfiguration config = getConfig();
         allowedStairs = new HashSet<>();
-        
-        List<String> stairList = config.getStringList("allowed-stairs");
-        for (String stairName : stairList) {
-            try {
-                Material material = Material.valueOf(stairName.toUpperCase());
-                if (material.name().endsWith("_STAIRS")) {
-                    allowedStairs.add(material);
-                }
-            } catch (IllegalArgumentException ignored) {
+        for (String name : getConfig().getStringList("allowed-stairs")) {
+            Material material = Material.matchMaterial(name);
+            if (material == null || !material.name().endsWith("_STAIRS")) {
+                getLogger().warning("Ignoring allowed-stairs entry '" + name + "': not a stair block on this server version");
+                continue;
             }
+            allowedStairs.add(material);
         }
-        
-        requirePermission = config.getBoolean("require-permission", false);
-        sitPermission = config.getString("sit-permission", "pandasit.use");
+        requirePermission = getConfig().getBoolean("require-permission", false);
+        sitPermission = getConfig().getString("sit-permission", "pandasit.use");
     }
 
-    private SchedulerAdapter detectScheduler() {
-        try {
-            Class.forName("io.papermc.paper.threadedregions.RegionizedServer");
-            return new FoliaSchedulerAdapter();
-        } catch (ClassNotFoundException e) {
-            return new PaperSchedulerAdapter(this);
-        }
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST)
+    @EventHandler(priority = EventPriority.HIGH)
     public void onPlayerInteract(PlayerInteractEvent event) {
-        if (event.getAction() != Action.RIGHT_CLICK_BLOCK) {
+        if (event.getAction() != Action.RIGHT_CLICK_BLOCK || event.getHand() != EquipmentSlot.HAND) {
+            return;
+        }
+        // Protection plugins deny block use in claims and regions; respect that.
+        if (event.useInteractedBlock() == Event.Result.DENY) {
             return;
         }
 
         Player player = event.getPlayer();
         Block block = event.getClickedBlock();
-        
         if (block == null || !allowedStairs.contains(block.getType())) {
             return;
         }
-
+        // Leave sneak-clicks and clicks with an item alone so players can still build against stairs.
+        if (player.isSneaking() || !player.getInventory().getItemInMainHand().getType().isAir()) {
+            return;
+        }
         if (requirePermission && !player.hasPermission(sitPermission)) {
             return;
         }
-
-        if (sittingPlayers.containsKey(player)) {
+        if (seats.containsKey(player.getUniqueId()) || player.isInsideVehicle() || player.isGliding() || player.isFlying()) {
+            return;
+        }
+        if (block.getBlockData() instanceof Stairs stairs && stairs.getHalf() == Bisected.Half.TOP) {
+            return;
+        }
+        if (!block.getRelative(BlockFace.UP).isPassable()) {
             return;
         }
 
-        Location blockLocation = normalizeBlockLocation(block.getLocation());
-        if (occupiedStairs.containsKey(blockLocation)) {
+        Location stair = block.getLocation();
+        if (!occupiedStairs.add(stair)) {
             return;
         }
 
         event.setCancelled(true);
-        sitPlayer(player, block);
+        sit(player, stair);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onPlayerMove(PlayerMoveEvent event) {
-        Player player = event.getPlayer();
-        if (!sittingPlayers.containsKey(player)) {
-            return;
-        }
-
-        Location from = event.getFrom();
-        Location to = event.getTo();
-        
-        if (to != null && (from.getBlockX() != to.getBlockX() || 
-            from.getBlockY() != to.getBlockY() || 
-            from.getBlockZ() != to.getBlockZ())) {
-            unsitPlayer(player);
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onPlayerToggleSneak(PlayerToggleSneakEvent event) {
-        Player player = event.getPlayer();
-        if (event.isSneaking() && sittingPlayers.containsKey(player)) {
-            unsitPlayer(player);
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onBlockBreak(BlockBreakEvent event) {
-        Block block = event.getBlock();
-        Location blockLocation = normalizeBlockLocation(block.getLocation());
-        
-        Player sittingPlayer = occupiedStairs.get(blockLocation);
-        if (sittingPlayer != null) {
-            unsitPlayer(sittingPlayer);
-        }
-    }
-
-    @EventHandler
-    public void onPlayerQuit(PlayerQuitEvent event) {
-        Player player = event.getPlayer();
-        if (sittingPlayers.containsKey(player)) {
-            unsitPlayer(player);
-        }
-    }
-
-    private void sitPlayer(Player player, Block block) {
-        Location blockLocation = normalizeBlockLocation(block.getLocation());
-        Location sitLocation = blockLocation.clone().add(0.5, 0.4, 0.5);
-        
-        ArmorStand marker = blockLocation.getWorld().spawn(sitLocation, ArmorStand.class, stand -> {
+    private void sit(Player player, Location stair) {
+        ArmorStand marker = stair.getWorld().spawn(stair.clone().add(0.5, 0.4, 0.5), ArmorStand.class, stand -> {
             stand.setVisible(false);
             stand.setGravity(false);
             stand.setInvulnerable(true);
             stand.setMarker(true);
             stand.setSmall(true);
-            stand.setCollidable(false);
-            stand.setCustomName("");
-            stand.setCustomNameVisible(false);
             stand.setSilent(true);
-            stand.setHealth(stand.getMaxHealth());
+            stand.setPersistent(false);
         });
-        
+        seats.put(player.getUniqueId(), new Seat(marker, stair));
         marker.addPassenger(player);
-        
-        scheduler.runTask(marker.getLocation(), () -> {
-            marker.setHealth(marker.getMaxHealth());
-        });
-        
-        sittingPlayers.put(player, marker);
-        occupiedStairs.put(blockLocation, player);
     }
 
-    private Location normalizeBlockLocation(Location location) {
-        Location normalized = location.clone();
-        normalized.setX(location.getBlockX());
-        normalized.setY(location.getBlockY());
-        normalized.setZ(location.getBlockZ());
-        normalized.setPitch(0);
-        normalized.setYaw(0);
-        return normalized;
-    }
-
-    private void unsitPlayer(Player player) {
-        ArmorStand marker = sittingPlayers.remove(player);
-        if (marker != null) {
-            Location blockLocation = null;
-            for (Map.Entry<Location, Player> entry : occupiedStairs.entrySet()) {
-                if (entry.getValue().equals(player)) {
-                    blockLocation = entry.getKey();
-                    break;
-                }
-            }
-            
-            float pitch = player.getLocation().getPitch();
-            float yaw = player.getLocation().getYaw();
-            
-            marker.removePassenger(player);
-            
-            if (blockLocation != null) {
-                Location teleportLocation = blockLocation.clone().add(0.5, 1.0, 0.5);
-                teleportLocation.setPitch(pitch);
-                teleportLocation.setYaw(yaw);
-                player.teleport(teleportLocation);
-            }
-            
-            scheduler.runTask(marker.getLocation(), () -> marker.remove());
-            
-            occupiedStairs.values().removeIf(p -> p.equals(player));
-        }
-    }
-
-    interface SchedulerAdapter {
-        void runTask(Location location, Runnable task);
-    }
-
-    private static class PaperSchedulerAdapter implements SchedulerAdapter {
-        private final JavaPlugin plugin;
-
-        PaperSchedulerAdapter(JavaPlugin plugin) {
-            this.plugin = plugin;
-        }
-
-        @Override
-        public void runTask(Location location, Runnable task) {
-            new BukkitRunnable() {
-                @Override
-                public void run() {
-                    task.run();
-                }
-            }.runTask(plugin);
-        }
-    }
-
-    private static class FoliaSchedulerAdapter implements SchedulerAdapter {
-        @Override
-        public void runTask(Location location, Runnable task) {
-            try {
-                Object world = location != null ? location.getWorld() : null;
-                if (world != null) {
-                    Object scheduler = world.getClass().getMethod("getScheduler").invoke(world);
-                    scheduler.getClass().getMethod("execute", Object.class, Runnable.class).invoke(scheduler, null, task);
-                } else {
-                    task.run();
-                }
-            } catch (Exception e) {
-                task.run();
+    // Fires for every way a player leaves the seat: sneaking, teleporting, dying, or the marker being removed.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDismount(EntityDismountEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            Seat seat = seats.get(player.getUniqueId());
+            if (seat != null && seat.marker().equals(event.getDismounted())) {
+                stand(player, false);
             }
         }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockBreak(BlockBreakEvent event) {
+        Location stair = event.getBlock().getLocation();
+        if (!occupiedStairs.contains(stair)) {
+            return;
+        }
+        seats.entrySet().stream()
+                .filter(entry -> entry.getValue().stair().equals(stair))
+                .map(entry -> Bukkit.getPlayer(entry.getKey()))
+                .filter(player -> player != null)
+                .findFirst()
+                .ifPresent(player -> stand(player, true));
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        stand(event.getPlayer(), true);
+    }
+
+    private void stand(Player player, boolean eject) {
+        Seat seat = seats.remove(player.getUniqueId());
+        if (seat == null) {
+            return;
+        }
+        occupiedStairs.remove(seat.stair());
+        if (eject) {
+            seat.marker().removePassenger(player);
+        }
+        seat.marker().remove();
+
+        // Next tick, put the player on top of the stair so they don't end up inside it. Skip players who
+        // left the seat by teleporting away or dying; the entity scheduler drops the task if they logged out.
+        Location standUp = seat.stair().clone().add(0.5, 1.0, 0.5);
+        player.getScheduler().run(this, task -> {
+            Location now = player.getLocation();
+            if (player.isDead() || !now.getWorld().equals(standUp.getWorld()) || now.distanceSquared(standUp) > 4) {
+                return;
+            }
+            standUp.setYaw(now.getYaw());
+            standUp.setPitch(now.getPitch());
+            player.teleportAsync(standUp);
+        }, null);
     }
 }
-
